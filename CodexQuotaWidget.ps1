@@ -537,15 +537,15 @@ function Set-QuotaLayout {
         $visibleCount = 1
     }
 
-    $fiveHourQuota = $null
+    $exhaustedQuota = $null
     foreach ($quota in @($Primary, $Secondary)) {
-        if ($null -ne $quota -and [int]$quota.DurationMins -eq 300) {
-            $fiveHourQuota = $quota
+        if ($null -ne $quota -and $quota.Remaining -le 0.5) {
+            $exhaustedQuota = $quota
             break
         }
     }
 
-    if ($null -ne $fiveHourQuota -and $fiveHourQuota.Remaining -le 0.5) {
+    if ($null -ne $exhaustedQuota) {
         $creditsTop = 99 + (($visibleCount - 1) * 78)
         $script:creditsRow.Panel.Location = [System.Drawing.Point]::new((Get-ScaledPixels 8), (Get-ScaledPixels $creditsTop))
         $script:creditsRow.Value.Text = Format-CreditsBalance $Credits
