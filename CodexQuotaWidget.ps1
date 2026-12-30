@@ -1,4 +1,4 @@
-Add-Type -AssemblyName System.Windows.Forms
+﻿Add-Type -AssemblyName System.Windows.Forms
 $script:instanceMutex = $null
 $script:instanceMutexCreated = $false
 try {
@@ -229,14 +229,6 @@ public sealed class CodexQuotaWidgetClient : IDisposable
         return StartOperation("usage", "account/rateLimits/read", "{\"excludeResetCreditDetails\":false}", timeoutMilliseconds);
     }
 
-    public bool StartResetConsume(string idempotencyKey, int timeoutMilliseconds)
-    {
-        if (String.IsNullOrWhiteSpace(idempotencyKey)) throw new ArgumentException("A reset request key is required.", "idempotencyKey");
-        string escapedKey = idempotencyKey.Replace("\\", "\\\\").Replace("\"", "\\\"");
-        string paramsJson = "{\"idempotencyKey\":\"" + escapedKey + "\",\"creditId\":null}";
-        return StartOperation("reset", "account/rateLimitResetCredit/consume", paramsJson, timeoutMilliseconds);
-    }
-
     public CodexQuotaAsyncResult DequeueResult()
     {
         CodexQuotaAsyncResult result;
@@ -326,6 +318,16 @@ function Get-QuotaWindow {
             } else {
                 $resetText = '重置 ' + $resetAt.ToString('MM-dd HH:mm')
             }
+            if ($duration -eq 10080) {
+                $left = $resetAt - [DateTimeOffset]::Now
+                if ($left.Days -gt 0) {
+                    $resetText += ' · 还剩 {0}天{1}小时' -f $left.Days, $left.Hours
+                } elseif ($left.TotalMinutes -gt 0) {
+                    $resetText += ' · 还剩 {0}小时{1}分' -f $left.Hours, $left.Minutes
+                } else {
+                    $resetText += ' · 等待重置'
+                }
+            }
         } catch { }
     }
 
@@ -357,11 +359,10 @@ function Convert-UsageResponse {
     $secondary = Get-QuotaWindow (Get-PropertyValue $limits 'secondary') '每周额度'
     $credits = Get-PropertyValue $limits 'credits'
     if ($null -eq $credits -and $null -ne $rootLimits) { $credits = Get-PropertyValue $rootLimits 'credits' }
-    $resetSummary = Get-PropertyValue $result 'rateLimitResetCredits'
-    $resetCount = Get-PropertyValue $resetSummary 'availableCount'
     return [pscustomobject]@{
         Primary = $primary
         Secondary = $secondary
+        ResetCreditCount = Get-PropertyValue (Get-PropertyValue $result 'rateLimitResetCredits') 'availableCount'
         Credits = if ($null -eq $credits) { $null } else {
             [pscustomobject]@{
                 HasCredits = Get-PropertyValue $credits 'hasCredits'
@@ -369,7 +370,6 @@ function Convert-UsageResponse {
                 Balance = Get-PropertyValue $credits 'balance'
             }
         }
-        ResetCreditCount = if ($null -eq $resetCount) { $null } else { [Math]::Max(0, [int]$resetCount) }
     }
 }
 
@@ -450,7 +450,7 @@ function New-QuotaCard {
 
     $resetLabel = New-Object System.Windows.Forms.Label
     $resetLabel.Location = [System.Drawing.Point]::new((Get-ScaledPixels 12), (Get-ScaledPixels 35))
-    $resetLabel.Size = [System.Drawing.Size]::new((Get-ScaledPixels 180), (Get-ScaledPixels 18))
+    $resetLabel.Size = [System.Drawing.Size]::new((Get-ScaledPixels 220), (Get-ScaledPixels 20))
     $resetLabel.Text = '等待额度数据…'
     $resetLabel.ForeColor = [System.Drawing.Color]::FromArgb(112, 121, 114)
     $resetLabel.Font = [System.Drawing.Font]::new('Microsoft YaHei UI', (Get-ScaledFontSize 9), [System.Drawing.FontStyle]::Regular)
@@ -507,6 +507,12 @@ function Set-QuotaCard {
 function Set-QuotaLayout {
     param($Primary, $Secondary, $Credits)
 
+    $single = ($null -eq $Primary) -xor ($null -eq $Secondary)
+    $cardTop = if ($single) { 6 } else { 21 }
+    foreach ($control in @($header, $logo, $heading, $script:refreshButton, $closeButton)) {
+        $control.Visible = -not $single
+    }
+
     $windowCards = @(
         [pscustomobject]@{ Card = $script:cards[0]; Quota = $Primary }
         [pscustomobject]@{ Card = $script:cards[1]; Quota = $Secondary }
@@ -521,7 +527,7 @@ function Set-QuotaLayout {
         $window.Card.Panel.Visible = $true
         $window.Card.Panel.Location = [System.Drawing.Point]::new(
             (Get-ScaledPixels 8),
-            (Get-ScaledPixels (21 + ($visibleCount * 78)))
+            (Get-ScaledPixels ($cardTop + ($visibleCount * 78)))
         )
         $visibleCount++
     }
@@ -546,14 +552,14 @@ function Set-QuotaLayout {
     }
 
     if ($null -ne $exhaustedQuota) {
-        $creditsTop = 99 + (($visibleCount - 1) * 78)
+        $creditsTop = $cardTop + ($visibleCount * 78)
         $script:creditsRow.Panel.Location = [System.Drawing.Point]::new((Get-ScaledPixels 8), (Get-ScaledPixels $creditsTop))
         $script:creditsRow.Value.Text = Format-CreditsBalance $Credits
         $script:creditsRow.Panel.Visible = $true
         $statusTop = $creditsTop + 27
     } else {
         $script:creditsRow.Panel.Visible = $false
-        $statusTop = 100 + (($visibleCount - 1) * 73)
+        $statusTop = if ($single) { 82 } else { 100 + (($visibleCount - 1) * 73) }
     }
 
     $script:statusLabel.Location = [System.Drawing.Point]::new((Get-ScaledPixels 13), (Get-ScaledPixels $statusTop))
@@ -606,6 +612,20 @@ function Set-StartupShortcut {
     }
 }
 
+function Set-UsageSyncError {
+    param([string]$Detail)
+
+    $script:resetCreditCountItem.Text = '重置卡：暂不可用'
+    $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
+    $script:statusLabel.Text = if ($null -eq $script:lastUsageSync) {
+        '额度暂未同步，正在重试'
+    } else {
+        '上次同步 ' + $script:lastUsageSync.ToString('HH:mm:ss') + ' · 重试中'
+    }
+    $script:form.AccessibleDescription = $Detail
+    $script:toolTip.SetToolTip($script:statusLabel, $Detail)
+}
+
 function Invoke-UsageUpdate {
     if ($script:isRefreshing) { return }
     try {
@@ -614,85 +634,12 @@ function Invoke-UsageUpdate {
         $script:isRefreshing = $true
         $script:refreshButton.Enabled = $false
         $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(92, 116, 101)
-        $script:statusLabel.Text = '正在更新…'
-        Update-ResetCreditMenuItem
+        if ($null -eq $script:lastUsageSync) { $script:statusLabel.Text = '正在更新…' }
     } catch {
         $script:isRefreshing = $false
-        $script:resetCreditCount = $null
-        Update-ResetCreditMenuItem
         $script:refreshButton.Enabled = $true
-        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-        $script:statusLabel.Text = '额度同步失败：将自动重试'
-        $script:form.AccessibleDescription = $_.Exception.Message
-        $script:toolTip.SetToolTip($script:statusLabel, $_.Exception.Message)
+        Set-UsageSyncError $_.Exception.Message
     }
-}
-
-function Update-ResetCreditMenuItem {
-    if ($null -eq $script:resetCreditMenuItem) { return }
-    if (-not [string]::IsNullOrWhiteSpace($script:pendingResetLoadError)) {
-        $script:resetCreditMenuItem.Text = '上次重置状态无法读取'
-        $script:resetCreditMenuItem.Enabled = $false
-    } elseif ($script:isRefreshing) {
-        $script:resetCreditMenuItem.Text = '额度同步中…'
-        $script:resetCreditMenuItem.Enabled = $false
-    } elseif ($null -ne $script:pendingResetKey) {
-        $script:resetCreditMenuItem.Text = '重试上次重置请求（使用同一请求编号）'
-        $script:resetCreditMenuItem.Enabled = $true
-    } elseif ($null -eq $script:resetCreditCount) {
-        $script:resetCreditMenuItem.Text = '重置卡状态暂不可用'
-        $script:resetCreditMenuItem.Enabled = $false
-    } elseif ($script:resetCreditCount -le 0) {
-        $script:resetCreditMenuItem.Text = '使用重置卡（0 张可用）'
-        $script:resetCreditMenuItem.Enabled = $false
-    } else {
-        $script:resetCreditMenuItem.Text = '使用重置卡（' + $script:resetCreditCount + ' 张可用）'
-        $script:resetCreditMenuItem.Enabled = $true
-    }
-}
-
-function Get-PendingResetKeyPath {
-    if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        throw '无法找到当前用户的本机应用数据目录。'
-    }
-    return Join-Path (Join-Path $env:LOCALAPPDATA 'CodexQuotaWidget') 'pending-reset-id.txt'
-}
-
-function Get-PendingResetKey {
-    $path = Get-PendingResetKeyPath
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-
-    $storedKey = [System.IO.File]::ReadAllText($path).Trim()
-    $parsedKey = [Guid]::Empty
-    if (-not [Guid]::TryParse($storedKey, [ref]$parsedKey)) {
-        throw '本机保存的重置请求编号无效。'
-    }
-    return $parsedKey.ToString('D')
-}
-
-function Save-PendingResetKey {
-    param([string]$Key)
-    $parsedKey = [Guid]::Empty
-    if (-not [Guid]::TryParse($Key, [ref]$parsedKey)) {
-        throw '重置请求编号无效，未发送请求。'
-    }
-
-    $path = Get-PendingResetKeyPath
-    $directory = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $directory)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    }
-    $temporaryPath = $path + '.tmp'
-    [System.IO.File]::WriteAllText($temporaryPath, $parsedKey.ToString('D'), [System.Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $temporaryPath -Destination $path -Force
-}
-
-function Clear-PendingResetKey {
-    $path = Get-PendingResetKeyPath
-    if (Test-Path -LiteralPath $path) {
-        Remove-Item -LiteralPath $path -Force
-    }
-    $script:pendingResetKey = $null
 }
 
 function Complete-BackgroundOperation {
@@ -703,155 +650,33 @@ function Complete-BackgroundOperation {
     $script:refreshButton.Enabled = $true
 
     if (-not [string]::IsNullOrWhiteSpace($finished.Error)) {
-        if ($finished.Kind -eq 'reset') {
-            $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-            $script:statusLabel.Text = '重置请求结果未确认：右键可安全重试'
-            $script:form.AccessibleDescription = $finished.Error
-            $script:toolTip.SetToolTip($script:statusLabel, $finished.Error)
+        Set-UsageSyncError $finished.Error
+        return
+    }
+
+    try {
+        $snapshot = Convert-UsageResponse $finished.Response
+        Set-QuotaCard $script:cards[0] $snapshot.Primary
+        Set-QuotaCard $script:cards[1] $snapshot.Secondary
+        Set-QuotaLayout $snapshot.Primary $snapshot.Secondary $snapshot.Credits
+        $script:resetCreditCountItem.Text = if ($null -eq $snapshot.ResetCreditCount) {
+            '重置卡：暂不可用'
         } else {
-            $script:resetCreditCount = $null
-            Update-ResetCreditMenuItem
-            $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-            $script:statusLabel.Text = '额度同步失败：将自动重试'
-            $script:form.AccessibleDescription = $finished.Error
-            $script:toolTip.SetToolTip($script:statusLabel, $finished.Error)
+            '重置卡：{0} 张' -f $snapshot.ResetCreditCount
         }
-        return
-    }
-
-    try {
-        $response = $finished.Response | ConvertFrom-Json
-        if ($response.error) {
-            $message = Get-PropertyValue $response.error 'message'
-            if ($message) { throw [string]$message }
-            throw 'Codex 返回了错误响应。'
-        }
-
-        if ($finished.Kind -eq 'usage') {
-            $snapshot = Convert-UsageResponse $finished.Response
-            Set-QuotaCard $script:cards[0] $snapshot.Primary
-            Set-QuotaCard $script:cards[1] $snapshot.Secondary
-            Set-QuotaLayout $snapshot.Primary $snapshot.Secondary $snapshot.Credits
-            $script:resetCreditCount = $snapshot.ResetCreditCount
-            Update-ResetCreditMenuItem
-            $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(108, 117, 110)
-            $script:statusLabel.Text = '额度已同步  ' + (Get-Date).ToString('HH:mm:ss') + '    ·    每 5 秒刷新'
-            $script:toolTip.SetToolTip($script:statusLabel, '额度通过本机 Codex CLI 读取。')
-            return
-        }
-
-        $result = Get-PropertyValue $response 'result'
-        $outcome = [string](Get-PropertyValue $result 'outcome')
-        switch ($outcome) {
-            'reset' {
-                Clear-PendingResetKey
-                Invoke-UsageUpdate
-                $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(32, 126, 76)
-                $script:statusLabel.Text = '重置卡已生效，正在同步额度…'
-            }
-            'alreadyRedeemed' {
-                Clear-PendingResetKey
-                Invoke-UsageUpdate
-                $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(32, 126, 76)
-                $script:statusLabel.Text = '重置卡已生效，正在同步额度…'
-            }
-            'noCredit' {
-                Clear-PendingResetKey
-                Invoke-UsageUpdate
-                $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-                $script:statusLabel.Text = '没有可用的重置卡'
-            }
-            'nothingToReset' {
-                Clear-PendingResetKey
-                Invoke-UsageUpdate
-                $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(168, 112, 24)
-                $script:statusLabel.Text = '当前没有符合重置条件的额度'
-            }
-            default {
-                throw 'Codex 返回了未知的重置结果；右键重试时会复用同一请求编号。'
-            }
-        }
+        $script:lastUsageSync = Get-Date
+        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(108, 117, 110)
+        $script:statusLabel.Text = '额度已同步  ' + $script:lastUsageSync.ToString('HH:mm:ss')
+        $script:form.AccessibleDescription = $script:statusLabel.Text
+        $script:toolTip.SetToolTip($script:statusLabel, '额度通过本机 Codex CLI 读取。')
     } catch {
-        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-        $script:statusLabel.Text = '重置请求结果未确认：右键可安全重试'
-        $script:form.AccessibleDescription = $_.Exception.Message
-        $script:toolTip.SetToolTip($script:statusLabel, $_.Exception.Message)
-    } finally {
-        Update-ResetCreditMenuItem
-    }
-}
-
-function Invoke-ResetCreditUse {
-    if ($script:isRefreshing) { return }
-    if (-not [string]::IsNullOrWhiteSpace($script:pendingResetLoadError)) {
-        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-        $script:statusLabel.Text = '上次重置状态无法读取；暂不重试'
-        $script:toolTip.SetToolTip($script:statusLabel, $script:pendingResetLoadError)
-        return
-    }
-    if ($null -eq $script:pendingResetKey -and $null -eq $script:resetCreditCount) {
-        Invoke-UsageUpdate
-        $script:statusLabel.Text = '正在读取重置卡状态…'
-        return
-    }
-    if ($null -eq $script:pendingResetKey -and $script:resetCreditCount -le 0) {
-        [System.Windows.Forms.MessageBox]::Show('当前没有可用的重置卡。', 'Codex 额度小窗', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
-        return
-    }
-
-    if ($null -eq $script:pendingResetKey) {
-        $prompt = '确定使用 1 张重置卡吗？这会消耗一张卡，并重置符合条件的 Codex 使用额度。'
-    } else {
-        $prompt = '上次请求结果未确认。将使用同一请求编号安全重试，避免重复消耗重置卡。是否继续？'
-    }
-    $answer = [System.Windows.Forms.MessageBox]::Show($prompt, '确认使用重置卡', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
-    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-
-    if ($null -eq $script:pendingResetKey) {
-        $newKey = [Guid]::NewGuid().ToString('D')
-        try {
-            Save-PendingResetKey $newKey
-            $script:pendingResetKey = $newKey
-        } catch {
-            $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-            $script:statusLabel.Text = '无法保存重置状态，未发送请求'
-            $script:form.AccessibleDescription = $_.Exception.Message
-            $script:toolTip.SetToolTip($script:statusLabel, $_.Exception.Message)
-            Update-ResetCreditMenuItem
-            return
-        }
-    }
-    try {
-        if ($null -eq $script:client) { $script:client = [CodexQuotaWidgetClient]::new(10000) }
-        if (-not $script:client.StartResetConsume($script:pendingResetKey, 15000)) { throw '额度操作正在处理中，请稍后再试。' }
-        $script:isRefreshing = $true
-        $script:refreshButton.Enabled = $false
-        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(168, 112, 24)
-        $script:statusLabel.Text = '正在使用重置卡…'
-        Update-ResetCreditMenuItem
-    } catch {
-        $script:isRefreshing = $false
-        $script:refreshButton.Enabled = $true
-        $script:statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(194, 67, 58)
-        $script:statusLabel.Text = '重置请求结果未确认：右键可安全重试'
-        $script:form.AccessibleDescription = $_.Exception.Message
-        $script:toolTip.SetToolTip($script:statusLabel, $_.Exception.Message)
-    } finally {
-        Update-ResetCreditMenuItem
+        Set-UsageSyncError $_.Exception.Message
     }
 }
 
 $script:isRefreshing = $false
+$script:lastUsageSync = $null
 $script:client = $null
-$script:resetCreditCount = $null
-$script:resetCreditMenuItem = $null
-$script:pendingResetKey = $null
-$script:pendingResetLoadError = $null
-try {
-    $script:pendingResetKey = Get-PendingResetKey
-} catch {
-    $script:pendingResetLoadError = $_.Exception.Message
-}
 $script:widgetScriptPath = $PSCommandPath
 $script:form = New-Object System.Windows.Forms.Form
 $script:form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
@@ -957,9 +782,8 @@ Set-WidgetDragHandler $script:form
 $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $refreshMenuItem = $contextMenu.Items.Add('立即刷新')
 $refreshMenuItem.Add_Click({ Invoke-UsageUpdate })
-$script:resetCreditMenuItem = $contextMenu.Items.Add('重置卡状态读取中…')
-$script:resetCreditMenuItem.Enabled = $false
-$script:resetCreditMenuItem.Add_Click({ Invoke-ResetCreditUse })
+$script:resetCreditCountItem = $contextMenu.Items.Add('重置卡：读取中…')
+$script:resetCreditCountItem.Enabled = $false
 $contextMenu.Items.Add('-') | Out-Null
 $script:autoStartMenuItem = $contextMenu.Items.Add('开机启动')
 $script:autoStartMenuItem.Checked = Test-Path -LiteralPath (Get-StartupShortcutPath)
@@ -980,7 +804,6 @@ $script:autoStartMenuItem.Add_Click({
     }
 })
 $contextMenu.Add_Opening({
-    Update-ResetCreditMenuItem
     $script:autoStartMenuItem.Checked = Test-Path -LiteralPath (Get-StartupShortcutPath)
 })
 $topMostMenuItem = $contextMenu.Items.Add('置顶显示')
@@ -1041,4 +864,3 @@ $script:form.Add_FormClosed({
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::Run($script:form)
-
